@@ -31,6 +31,14 @@ button.active{background:var(--acc);color:#000}
 a.btn{display:inline-flex;align-items:center;background:#03c75a;color:#fff;border-radius:999px;padding:8px 14px;font-size:14px;min-height:40px;text-decoration:none;font-weight:700}
 .tr{cursor:pointer;text-decoration:underline dotted rgba(255,255,255,.3);text-underline-offset:4px}
 #msg{text-align:center;color:var(--dim);padding:20vh 24px;font-size:18px}
+#nf{display:flex;gap:10px;justify-content:center;flex-wrap:wrap;margin-top:18px}
+#search{position:fixed;inset:0;background:rgba(10,10,10,.97);z-index:5;padding:18px;overflow:auto}
+#search .row{display:flex;gap:8px;max-width:640px;margin:0 auto 12px}
+#sq{flex:1;font:inherit;font-size:16px;padding:12px;border-radius:10px;border:1px solid #444;background:#1e1e1e;color:#fff}
+#sres{max-width:640px;margin:0 auto}
+.res{display:flex;flex-direction:column;align-items:flex-start;width:100%;text-align:left;border-radius:12px;margin-bottom:8px;padding:12px 14px;gap:2px}
+.res span{font-size:13px;color:var(--dim)}
+.hint{color:var(--dim);text-align:center}
 #setup{max-width:560px;margin:8vh auto;padding:24px}
 #setup h1{font-size:28px;margin:0 0 10px}
 #setup ol{padding-left:20px;color:#ddd}
@@ -71,11 +79,18 @@ a.btn{display:inline-flex;align-items:center;background:#03c75a;color:#fff;borde
 <main id="lyrics"></main>
 <div id="msg" class="hidden"></div>
 
+<section id="search" class="hidden">
+  <div class="row"><input id="sq" placeholder="歌名或歌手（韓文、英文都可以）" enterkeyhint="search"><button class="primary" id="sgo">搜尋</button><button id="sx">關閉</button></div>
+  <p class="hint" style="font-size:13px">點選正確的版本，下次播這首會自動記住</p>
+  <div id="sres"></div>
+</section>
+
 <div id="bar" class="hidden">
   <button id="minus">歌詞慢 −0.5s</button>
   <span id="off">偏移 0.0s</span>
   <button id="plus">歌詞快 +0.5s</button>
   <button id="trbtn">中文翻譯</button>
+  <button id="sbtn">找歌詞</button>
   <a id="papago" class="btn" href="https://papago.naver.com/" target="_blank" rel="noopener">Papago 整首</a>
   <button id="logout">登出</button>
 </div>
@@ -146,36 +161,93 @@ function parseLRC(txt){
   return out.sort((a,b)=>a.t-b.t);
 }
 
-async function findLyrics(tr){
-  const key = tr.id;
-  if(cache.has(key)) return cache.get(key);
-  const name = tr.name, artist = tr.artists[0]?.name||'', album = tr.album?.name||'', dur = Math.round(tr.duration_ms/1000);
-  let hit = null;
-  try{
-    const r = await fetch('https://lrclib.net/api/get?'+new URLSearchParams({track_name:name,artist_name:artist,album_name:album,duration:dur}));
-    if(r.ok) hit = await r.json();
-  }catch{}
-  if(!hit || (!hit.syncedLyrics && !hit.plainLyrics)){
-    // 退而求其次：模糊搜尋，挑時長最接近、優先有同步歌詞的
-    const clean = name.replace(/\s*[\(\[（【].*?[\)\]）】]/g,'').replace(/\s+-\s+.*$/,'');
-    try{
-      const r = await fetch('https://lrclib.net/api/search?'+new URLSearchParams({track_name:clean,artist_name:artist}));
-      let list = r.ok ? await r.json() : [];
-      if(!list.length){
-        const r2 = await fetch('https://lrclib.net/api/search?'+new URLSearchParams({q:clean+' '+artist}));
-        list = r2.ok ? await r2.json() : [];
-      }
-      list.sort((a,b)=>(!!b.syncedLyrics - !!a.syncedLyrics) || Math.abs(a.duration-dur)-Math.abs(b.duration-dur));
-      hit = list.find(x=>Math.abs(x.duration-dur)<=8) || list[0] || null;
-    }catch{}
-  }
-  const res = !hit ? {type:'none'}
+const lrc = async (path, params) => {
+  try{ const r = await fetch('https://lrclib.net/api/'+path+(params?'?'+new URLSearchParams(params):'')); return r.ok ? await r.json() : null }catch{ return null }
+};
+const norm = s => (s||'').toLowerCase().replace(/[\s\-_.,'’"!?()（）\[\]【】]/g,'');
+function toRes(hit){
+  return !hit ? {type:'none'}
     : hit.instrumental ? {type:'inst'}
     : hit.syncedLyrics ? {type:'synced',lines:parseLRC(hit.syncedLyrics)}
     : hit.plainLyrics ? {type:'plain',text:hit.plainLyrics}
     : {type:'none'};
-  cache.set(key,res);
+}
+const cleanName = n => n.replace(/\s*[\(\[（【].*?[\)\]）】]/g,'').replace(/\s+-\s+.*$/,'').replace(/\s*feat\..*$/i,'').trim() || n;
+
+async function findLyrics(tr){
+  const key = tr.id;
+  if(cache.has(key)) return cache.get(key);
+  // 之前手動選過的版本
+  const picked = store.get('pick:'+key);
+  if(picked){ const h = await lrc('get/'+picked); if(h){ const r=toRes(h); cache.set(key,r); return r } }
+
+  const name = tr.name, artists = tr.artists.map(a=>a.name), artist = artists[0]||'', album = tr.album?.name||'', dur = Math.round(tr.duration_ms/1000);
+  let hit = await lrc('get',{track_name:name,artist_name:artist,album_name:album,duration:dur});
+  if(!hit || (!hit.syncedLyrics && !hit.plainLyrics && !hit.instrumental)){
+    // 模糊搜尋：好幾種查法都試，再用「歌名＋時長」挑最像的
+    // （韓文歌在歌詞庫常寫成韓文歌手名，例如 양요섭，跟 Spotify 的英文名對不上，所以也會只用歌名查）
+    const clean = cleanName(name);
+    const queries = [
+      {track_name:clean, artist_name:artist},
+      {track_name:clean},
+      {q:clean+' '+artist},
+      {q:clean}
+    ];
+    const seen = new Map();
+    for(const q of queries){
+      const list = await lrc('search', q) || [];
+      for(const x of list) seen.set(x.id, x);
+      if([...seen.values()].some(x=>x.syncedLyrics && Math.abs(x.duration-dur)<=3 && norm(x.trackName)===norm(clean))) break;
+    }
+    const score = x => {
+      const dd = Math.abs((x.duration||0)-dur);
+      if(dd>10) return -1;
+      let s = 10 - dd;
+      if(x.syncedLyrics) s += 8; else if(!x.plainLyrics) return -1;
+      const tn = norm(x.trackName), cn = norm(clean);
+      if(tn===cn) s += 10; else if(tn.includes(cn)||cn.includes(tn)) s += 5;
+      if(artists.some(a=>norm(x.artistName).includes(norm(a))||norm(a).includes(norm(x.artistName)))) s += 6;
+      return s;
+    };
+    hit = [...seen.values()].map(x=>[score(x),x]).filter(p=>p[0]>=12).sort((a,b)=>b[0]-a[0])[0]?.[1] || null;
+  }
+  const res = toRes(hit);
+  if(res.type!=='none') cache.set(key,res);
   return res;
+}
+
+// ---------- 手動搜尋 ----------
+let curTrack = null;
+function openSearch(){
+  $('search').classList.remove('hidden');
+  $('sq').value = curTrack ? cleanName(curTrack.name) : '';
+  $('sres').innerHTML = '';
+  runSearch();
+}
+async function runSearch(){
+  const q = $('sq').value.trim(); if(!q) return;
+  const box = $('sres'); box.innerHTML = '<p class="hint">搜尋中…</p>';
+  const list = await lrc('search',{q}) || [];
+  box.innerHTML = '';
+  if(!list.length){ box.innerHTML = '<p class="hint">沒有結果，試試只打歌名，或改用韓文/英文歌名、歌手名</p>'; return }
+  const dur = curTrack ? Math.round(curTrack.duration_ms/1000) : 0;
+  list.sort((a,b)=>(!!b.syncedLyrics-!!a.syncedLyrics) || Math.abs(a.duration-dur)-Math.abs(b.duration-dur));
+  for(const x of list.slice(0,20)){
+    const b = document.createElement('button'); b.className='res';
+    const t = document.createElement('b'); t.textContent = x.trackName;
+    const m = document.createElement('span');
+    const mm = Math.floor(x.duration/60)+':'+String(Math.round(x.duration%60)).padStart(2,'0');
+    m.textContent = x.artistName+' · '+mm+(x.syncedLyrics?' · 同步歌詞':x.plainLyrics?' · 一般歌詞':' · 無歌詞');
+    b.append(t,m);
+    b.onclick = ()=>{
+      if(!curTrack) return;
+      store.set('pick:'+curTrack.id, x.id);
+      const r = toRes(x); cache.set(curTrack.id, r); trCache.delete(curTrack.id);
+      $('search').classList.add('hidden');
+      renderLyrics(r); updatePapago(); applyTranslation(curTrack.id);
+    };
+    box.appendChild(b);
+  }
 }
 
 // ---------- Translation ----------
@@ -288,7 +360,14 @@ function renderLyrics(res){
     window.scrollTo({top:0});
   }else{
     $('src').textContent='';
-    showMsg(res.type==='inst'?'♪ 純音樂':'找不到這首歌的歌詞 😢');
+    showMsg(res.type==='inst'?'♪ 純音樂':'自動找不到這首歌的歌詞 😢');
+    if(res.type!=='inst' && curTrack){
+      const nf=document.createElement('div'); nf.id='nf';
+      const b=document.createElement('button'); b.className='primary'; b.textContent='手動搜尋'; b.onclick=openSearch;
+      const a=document.createElement('a'); a.className='btn'; a.target='_blank'; a.rel='noopener'; a.textContent='到 Naver 看歌詞';
+      a.href='https://search.naver.com/search.naver?'+new URLSearchParams({query:cleanName(curTrack.name)+' '+(curTrack.artists[0]?.name||'')+' 가사'});
+      nf.append(b,a); $('msg').appendChild(nf);
+    }
   }
 }
 
@@ -303,7 +382,7 @@ async function poll(){
     if(!tr || j.currently_playing_type!=='track'){showMsg('目前播放的不是歌曲');cur.playing=false;return}
     cur.progress = j.progress_ms; cur.at = performance.now() - 0; cur.playing = j.is_playing; cur.dur = tr.duration_ms;
     if(tr.id !== cur.id){
-      cur.id = tr.id;
+      cur.id = tr.id; curTrack = tr;
       $('title').textContent = tr.name;
       $('artist').textContent = tr.artists.map(a=>a.name).join(', ');
       const img = tr.album?.images?.[0]?.url || '';
@@ -354,6 +433,10 @@ function setOffset(v){offset=Math.round(v);store.set('offset',offset);$('off').t
   $('plus').onclick = ()=>setOffset(offset+500);
   setOffset(offset);
   $('trbtn').onclick = ()=>setTr(!trOn);
+  $('sbtn').onclick = openSearch;
+  $('sgo').onclick = runSearch;
+  $('sq').addEventListener('keydown',e=>{if(e.key==='Enter')runSearch()});
+  $('sx').onclick = ()=>$('search').classList.add('hidden');
   setTr(trOn);
   try{ await handleCallback() }catch(e){ console.error(e) }
   if(!store.get('refresh') && !store.get('access')){ $('setup').classList.remove('hidden'); return }
