@@ -188,10 +188,15 @@ function jsonp(url){
   });
 }
 const hasHangul = s => /[가-힯]/.test(s||'');
+function koLyrics(t){
+  const c=(t||'').replace(/\[[^\]]*\]/g,'');
+  const h=(c.match(/[가-힯]/g)||[]).length, l=(c.match(/[A-Za-z]/g)||[]).length;
+  return h>=10 && h/(h+l/3) > 0.25;
+}
 const lyricsText = x => (x && (x.syncedLyrics || x.plainLyrics)) || '';
 // 韓文羅馬拼音：沒有韓文字，但很多字含 eo / eu / ae / ui 這類英文少見的拼法
 function isRomanized(text){
-  if(!text || hasHangul(text)) return false;
+  if(!text || koLyrics(text)) return false;
   const w = text.toLowerCase().replace(/\[[^\]]*\]/g,' ').match(/[a-z]+/g) || [];
   if(w.length < 15) return false;
   return w.filter(x=>/eo|eu|ae|ui|yeo|yeon/.test(x)).length / w.length > 0.12;
@@ -235,16 +240,18 @@ async function koreanName(tr){
 }
 
 // ---------- 找歌詞 ----------
-async function searchWith(alt, dur){
+async function searchWith(alt, dur, extraArtists=[]){
+  const artistList = [...alt.artists, ...extraArtists];
   const clean = cleanName(alt.name), artist = alt.artists[0]||'';
   const exact = await lrc('get',{track_name:alt.name,artist_name:artist,duration:dur});
   if(exact && (exact.instrumental || (exact.syncedLyrics && !isRomanized(exact.syncedLyrics)))) return [99, exact];
+  if(exact && isRomanized(lyricsText(exact))) { /* 拼音版不收 */ }
   const queries = [{track_name:clean, artist_name:artist},{track_name:clean},{q:clean+' '+artist},{q:clean}];
   const seen = new Map();
   if(exact && exact.plainLyrics) seen.set(exact.id, exact);
   for(const q of queries){
     for(const x of (await lrc('search', q) || [])) seen.set(x.id, x);
-    if([...seen.values()].some(x=>x.syncedLyrics && hasHangul(x.syncedLyrics) && Math.abs(x.duration-dur)<=3 && norm(x.trackName)===norm(clean))) break;
+    if([...seen.values()].some(x=>x.syncedLyrics && koLyrics(x.syncedLyrics) && Math.abs(x.duration-dur)<=3 && norm(x.trackName)===norm(clean))) break;
   }
   const score = x => {
     const dd = Math.abs((x.duration||0)-dur);
@@ -252,10 +259,11 @@ async function searchWith(alt, dur){
     let s = 10 - dd;
     if(x.syncedLyrics) s += 8; else if(!x.plainLyrics) return -1;
     const lt = lyricsText(x);
-    if(hasHangul(lt)) s += 20; else if(isRomanized(lt)) s -= 30;
+    if(koLyrics(lt)) s += 20; else if(isRomanized(lt)) s -= 30;
     const tn = norm(x.trackName), cn = norm(clean);
     if(tn===cn) s += 10; else if(tn && cn && (tn.includes(cn)||cn.includes(tn))) s += 5;
-    if(alt.artists.some(a=>{const n=norm(a),m=norm(x.artistName);return n&&m&&(m.includes(n)||n.includes(m))})) s += 6;
+    const am = norm(x.artistName);
+    if(artistList.some(a=>{const n=norm(a);return n&&am&&(am.includes(n)||n.includes(am))})) s += 6; else s -= 25;
     return s;
   };
   return [...seen.values()].map(x=>[score(x),x]).filter(p=>p[0]>=12).sort((a,b)=>b[0]-a[0])[0] || [0,null];
@@ -274,9 +282,9 @@ async function findLyrics(tr){
   if(!hit || (!hit.syncedLyrics && !hit.instrumental) || isRomanized(lyricsText(hit))){
     for(const alt of await koreanName(tr)){
       if(cur.id===tr.id) $('src').textContent = '用韓文名「'+alt.name+'」搜尋中…';
-      const [s2, h2] = await searchWith(alt, dur);
+      const [s2, h2] = await searchWith(alt, dur, orig.artists);
       if(h2 && (!hit || s2 > sc)){ sc = s2; hit = h2 }
-      if(hit && (hit.syncedLyrics || hit.instrumental)) break;
+      if(hit && (hit.instrumental || (hit.syncedLyrics && !isRomanized(lyricsText(hit))))) break;
     }
   }
   const res = toRes(hit);
@@ -300,7 +308,7 @@ async function runSearch(){
   box.innerHTML = '';
   if(!list.length){ box.innerHTML = '<p class="hint">沒有結果，試試只打歌名，或改用韓文/英文歌名、歌手名</p>'; return }
   const dur = curTrack ? Math.round(curTrack.duration_ms/1000) : 0;
-  const rank = x => (x.syncedLyrics?2:0) + (hasHangul(lyricsText(x))?3:0) - (isRomanized(lyricsText(x))?3:0);
+  const rank = x => (x.syncedLyrics?2:0) + (koLyrics(lyricsText(x))?3:0) - (isRomanized(lyricsText(x))?3:0);
   list.sort((a,b)=>rank(b)-rank(a) || Math.abs(a.duration-dur)-Math.abs(b.duration-dur));
   for(const x of list.slice(0,20)){
     const b = document.createElement('button'); b.className='res';
@@ -308,7 +316,7 @@ async function runSearch(){
     const m = document.createElement('span');
     const mm = Math.floor(x.duration/60)+':'+String(Math.round(x.duration%60)).padStart(2,'0');
     const lt=lyricsText(x);
-    m.textContent = x.artistName+' · '+mm+(x.syncedLyrics?' · 同步歌詞':x.plainLyrics?' · 一般歌詞':' · 無歌詞')+(hasHangul(lt)?' · 韓文':isRomanized(lt)?' · 羅馬拼音':'');
+    m.textContent = x.artistName+' · '+mm+(x.syncedLyrics?' · 同步歌詞':x.plainLyrics?' · 一般歌詞':' · 無歌詞')+(koLyrics(lt)?' · 韓文':isRomanized(lt)?' · 羅馬拼音':'');
     b.append(t,m);
     b.onclick = ()=>{
       if(!curTrack) return;
