@@ -174,42 +174,100 @@ function toRes(hit){
 }
 const cleanName = n => n.replace(/\s*[\(\[（【].*?[\)\]）】]/g,'').replace(/\s+-\s+.*$/,'').replace(/\s*feat\..*$/i,'').trim() || n;
 
+// ---------- 英文歌名 → 韓文原名 ----------
+function jsonp(url){
+  return new Promise((resolve,reject)=>{
+    const cb='jp'+Math.random().toString(36).slice(2);
+    const sc=document.createElement('script');
+    const done=()=>{clearTimeout(t);delete window[cb];sc.remove()};
+    const t=setTimeout(()=>{done();reject(new Error('timeout'))},8000);
+    window[cb]=d=>{done();resolve(d)};
+    sc.onerror=()=>{done();reject(new Error('jsonp'))};
+    sc.src=url+'&callback='+cb;
+    document.head.appendChild(sc);
+  });
+}
+const hasHangul = s => /[가-힯]/.test(s||'');
+// 1) 請 Spotify 用韓文語系回傳同一首歌
+async function spotifyKo(tr){
+  try{
+    const tk = await token();
+    const r = await fetch('https://api.spotify.com/v1/tracks/'+tr.id+'?locale=ko_KR',{headers:{Authorization:'Bearer '+tk,'Accept-Language':'ko-KR,ko;q=0.9'}});
+    if(!r.ok) return null;
+    const j = await r.json();
+    return {name:j.name, artists:j.artists.map(a=>a.name), src:'Spotify'};
+  }catch{ return null }
+}
+// 2) 到 Apple Music 韓國區找同一位歌手、長度一樣的歌
+async function itunesKo(tr){
+  const dur = tr.duration_ms, artist = tr.artists[0]?.name||'';
+  const pick = list => {
+    const ok = (list||[]).filter(x=>x.kind==='song' && Math.abs((x.trackTimeMillis||0)-dur)<=2500 && !/inst/i.test(x.trackName));
+    ok.sort((a,b)=>Math.abs(a.trackTimeMillis-dur)-Math.abs(b.trackTimeMillis-dur));
+    const x = ok.find(y=>hasHangul(y.trackName)) || ok[0];
+    return x ? {name:x.trackName, artists:[x.artistName], src:'Apple Music'} : null;
+  };
+  const base='https://itunes.apple.com/search?country=KR&media=music&entity=song&lang=ko_kr';
+  try{
+    const r1 = await jsonp(base+'&limit=25&term='+encodeURIComponent(cleanName(tr.name)+' '+artist));
+    const p1 = pick(r1.results); if(p1) return p1;
+    const r2 = await jsonp(base+'&limit=200&term='+encodeURIComponent(artist));
+    return pick(r2.results);
+  }catch{ return null }
+}
+const koCache = new Map();
+async function koreanName(tr){
+  if(koCache.has(tr.id)) return koCache.get(tr.id);
+  const out = [];
+  const sp = await spotifyKo(tr);
+  if(sp && (sp.name!==tr.name || sp.artists[0]!==tr.artists[0]?.name)) out.push(sp);
+  if(!out.some(x=>hasHangul(x.name))){ const it = await itunesKo(tr); if(it) out.push(it) }
+  koCache.set(tr.id,out);
+  return out;
+}
+
+// ---------- 找歌詞 ----------
+async function searchWith(alt, dur){
+  const clean = cleanName(alt.name), artist = alt.artists[0]||'';
+  const exact = await lrc('get',{track_name:alt.name,artist_name:artist,duration:dur});
+  if(exact && (exact.syncedLyrics || exact.instrumental)) return [99, exact];
+  const queries = [{track_name:clean, artist_name:artist},{track_name:clean},{q:clean+' '+artist},{q:clean}];
+  const seen = new Map();
+  if(exact && exact.plainLyrics) seen.set(exact.id, exact);
+  for(const q of queries){
+    for(const x of (await lrc('search', q) || [])) seen.set(x.id, x);
+    if([...seen.values()].some(x=>x.syncedLyrics && Math.abs(x.duration-dur)<=3 && norm(x.trackName)===norm(clean))) break;
+  }
+  const score = x => {
+    const dd = Math.abs((x.duration||0)-dur);
+    if(dd>10) return -1;
+    let s = 10 - dd;
+    if(x.syncedLyrics) s += 8; else if(!x.plainLyrics) return -1;
+    const tn = norm(x.trackName), cn = norm(clean);
+    if(tn===cn) s += 10; else if(tn && cn && (tn.includes(cn)||cn.includes(tn))) s += 5;
+    if(alt.artists.some(a=>{const n=norm(a),m=norm(x.artistName);return n&&m&&(m.includes(n)||n.includes(m))})) s += 6;
+    return s;
+  };
+  return [...seen.values()].map(x=>[score(x),x]).filter(p=>p[0]>=12).sort((a,b)=>b[0]-a[0])[0] || [0,null];
+}
+
 async function findLyrics(tr){
   const key = tr.id;
   if(cache.has(key)) return cache.get(key);
-  // 之前手動選過的版本
   const picked = store.get('pick:'+key);
   if(picked){ const h = await lrc('get/'+picked); if(h){ const r=toRes(h); cache.set(key,r); return r } }
 
-  const name = tr.name, artists = tr.artists.map(a=>a.name), artist = artists[0]||'', album = tr.album?.name||'', dur = Math.round(tr.duration_ms/1000);
-  let hit = await lrc('get',{track_name:name,artist_name:artist,album_name:album,duration:dur});
-  if(!hit || (!hit.syncedLyrics && !hit.plainLyrics && !hit.instrumental)){
-    // 模糊搜尋：好幾種查法都試，再用「歌名＋時長」挑最像的
-    // （韓文歌在歌詞庫常寫成韓文歌手名，例如 양요섭，跟 Spotify 的英文名對不上，所以也會只用歌名查）
-    const clean = cleanName(name);
-    const queries = [
-      {track_name:clean, artist_name:artist},
-      {track_name:clean},
-      {q:clean+' '+artist},
-      {q:clean}
-    ];
-    const seen = new Map();
-    for(const q of queries){
-      const list = await lrc('search', q) || [];
-      for(const x of list) seen.set(x.id, x);
-      if([...seen.values()].some(x=>x.syncedLyrics && Math.abs(x.duration-dur)<=3 && norm(x.trackName)===norm(clean))) break;
+  const dur = Math.round(tr.duration_ms/1000);
+  const orig = {name:tr.name, artists:tr.artists.map(a=>a.name)};
+  let [sc, hit] = await searchWith(orig, dur);
+  // 沒找到同步歌詞 → 換成韓文原名再找一次
+  if(!hit || (!hit.syncedLyrics && !hit.instrumental)){
+    for(const alt of await koreanName(tr)){
+      if(cur.id===tr.id) $('src').textContent = '用韓文名「'+alt.name+'」搜尋中…';
+      const [s2, h2] = await searchWith(alt, dur);
+      if(h2 && (!hit || s2 > sc)){ sc = s2; hit = h2 }
+      if(hit && (hit.syncedLyrics || hit.instrumental)) break;
     }
-    const score = x => {
-      const dd = Math.abs((x.duration||0)-dur);
-      if(dd>10) return -1;
-      let s = 10 - dd;
-      if(x.syncedLyrics) s += 8; else if(!x.plainLyrics) return -1;
-      const tn = norm(x.trackName), cn = norm(clean);
-      if(tn===cn) s += 10; else if(tn.includes(cn)||cn.includes(tn)) s += 5;
-      if(artists.some(a=>norm(x.artistName).includes(norm(a))||norm(a).includes(norm(x.artistName)))) s += 6;
-      return s;
-    };
-    hit = [...seen.values()].map(x=>[score(x),x]).filter(p=>p[0]>=12).sort((a,b)=>b[0]-a[0])[0]?.[1] || null;
   }
   const res = toRes(hit);
   if(res.type!=='none') cache.set(key,res);
@@ -220,7 +278,8 @@ async function findLyrics(tr){
 let curTrack = null;
 function openSearch(){
   $('search').classList.remove('hidden');
-  $('sq').value = curTrack ? cleanName(curTrack.name) : '';
+  const ko = curTrack && (koCache.get(curTrack.id)||[]).find(x=>hasHangul(x.name));
+  $('sq').value = curTrack ? cleanName(ko ? ko.name : curTrack.name) : '';
   $('sres').innerHTML = '';
   runSearch();
 }
@@ -365,7 +424,8 @@ function renderLyrics(res){
       const nf=document.createElement('div'); nf.id='nf';
       const b=document.createElement('button'); b.className='primary'; b.textContent='手動搜尋'; b.onclick=openSearch;
       const a=document.createElement('a'); a.className='btn'; a.target='_blank'; a.rel='noopener'; a.textContent='到 Naver 看歌詞';
-      a.href='https://search.naver.com/search.naver?'+new URLSearchParams({query:cleanName(curTrack.name)+' '+(curTrack.artists[0]?.name||'')+' 가사'});
+      const ko=(koCache.get(curTrack.id)||[]).find(x=>hasHangul(x.name));
+      a.href='https://search.naver.com/search.naver?'+new URLSearchParams({query:cleanName(ko?ko.name:curTrack.name)+' '+(ko?ko.artists[0]:(curTrack.artists[0]?.name||''))+' 가사'});
       nf.append(b,a); $('msg').appendChild(nf);
     }
   }
@@ -392,6 +452,11 @@ async function poll(){
       $('src').textContent='搜尋歌詞中…'; showMsg('搜尋歌詞中…');
       const id = tr.id;
       const res = await findLyrics(tr);
+      const ko = (koCache.get(id)||[]).find(x=>hasHangul(x.name));
+      if(ko && cur.id===id && !hasHangul(tr.name)){
+        $('title').textContent = ko.name;
+        $('artist').textContent = ko.artists.join(', ') + ' · ' + tr.name;
+      }
       if(cur.id===id){ renderLyrics(res); updatePapago(); applyTranslation(id) }
     }
   }catch(e){
