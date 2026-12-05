@@ -188,6 +188,14 @@ function jsonp(url){
   });
 }
 const hasHangul = s => /[가-힯]/.test(s||'');
+const lyricsText = x => (x && (x.syncedLyrics || x.plainLyrics)) || '';
+// 韓文羅馬拼音：沒有韓文字，但很多字含 eo / eu / ae / ui 這類英文少見的拼法
+function isRomanized(text){
+  if(!text || hasHangul(text)) return false;
+  const w = text.toLowerCase().replace(/\[[^\]]*\]/g,' ').match(/[a-z]+/g) || [];
+  if(w.length < 15) return false;
+  return w.filter(x=>/eo|eu|ae|ui|yeo|yeon/.test(x)).length / w.length > 0.12;
+}
 // 1) 請 Spotify 用韓文語系回傳同一首歌
 async function spotifyKo(tr){
   try{
@@ -230,19 +238,21 @@ async function koreanName(tr){
 async function searchWith(alt, dur){
   const clean = cleanName(alt.name), artist = alt.artists[0]||'';
   const exact = await lrc('get',{track_name:alt.name,artist_name:artist,duration:dur});
-  if(exact && (exact.syncedLyrics || exact.instrumental)) return [99, exact];
+  if(exact && (exact.instrumental || (exact.syncedLyrics && !isRomanized(exact.syncedLyrics)))) return [99, exact];
   const queries = [{track_name:clean, artist_name:artist},{track_name:clean},{q:clean+' '+artist},{q:clean}];
   const seen = new Map();
   if(exact && exact.plainLyrics) seen.set(exact.id, exact);
   for(const q of queries){
     for(const x of (await lrc('search', q) || [])) seen.set(x.id, x);
-    if([...seen.values()].some(x=>x.syncedLyrics && Math.abs(x.duration-dur)<=3 && norm(x.trackName)===norm(clean))) break;
+    if([...seen.values()].some(x=>x.syncedLyrics && hasHangul(x.syncedLyrics) && Math.abs(x.duration-dur)<=3 && norm(x.trackName)===norm(clean))) break;
   }
   const score = x => {
     const dd = Math.abs((x.duration||0)-dur);
     if(dd>10) return -1;
     let s = 10 - dd;
     if(x.syncedLyrics) s += 8; else if(!x.plainLyrics) return -1;
+    const lt = lyricsText(x);
+    if(hasHangul(lt)) s += 20; else if(isRomanized(lt)) s -= 30;
     const tn = norm(x.trackName), cn = norm(clean);
     if(tn===cn) s += 10; else if(tn && cn && (tn.includes(cn)||cn.includes(tn))) s += 5;
     if(alt.artists.some(a=>{const n=norm(a),m=norm(x.artistName);return n&&m&&(m.includes(n)||n.includes(m))})) s += 6;
@@ -261,7 +271,7 @@ async function findLyrics(tr){
   const orig = {name:tr.name, artists:tr.artists.map(a=>a.name)};
   let [sc, hit] = await searchWith(orig, dur);
   // 沒找到同步歌詞 → 換成韓文原名再找一次
-  if(!hit || (!hit.syncedLyrics && !hit.instrumental)){
+  if(!hit || (!hit.syncedLyrics && !hit.instrumental) || isRomanized(lyricsText(hit))){
     for(const alt of await koreanName(tr)){
       if(cur.id===tr.id) $('src').textContent = '用韓文名「'+alt.name+'」搜尋中…';
       const [s2, h2] = await searchWith(alt, dur);
@@ -290,13 +300,15 @@ async function runSearch(){
   box.innerHTML = '';
   if(!list.length){ box.innerHTML = '<p class="hint">沒有結果，試試只打歌名，或改用韓文/英文歌名、歌手名</p>'; return }
   const dur = curTrack ? Math.round(curTrack.duration_ms/1000) : 0;
-  list.sort((a,b)=>(!!b.syncedLyrics-!!a.syncedLyrics) || Math.abs(a.duration-dur)-Math.abs(b.duration-dur));
+  const rank = x => (x.syncedLyrics?2:0) + (hasHangul(lyricsText(x))?3:0) - (isRomanized(lyricsText(x))?3:0);
+  list.sort((a,b)=>rank(b)-rank(a) || Math.abs(a.duration-dur)-Math.abs(b.duration-dur));
   for(const x of list.slice(0,20)){
     const b = document.createElement('button'); b.className='res';
     const t = document.createElement('b'); t.textContent = x.trackName;
     const m = document.createElement('span');
     const mm = Math.floor(x.duration/60)+':'+String(Math.round(x.duration%60)).padStart(2,'0');
-    m.textContent = x.artistName+' · '+mm+(x.syncedLyrics?' · 同步歌詞':x.plainLyrics?' · 一般歌詞':' · 無歌詞');
+    const lt=lyricsText(x);
+    m.textContent = x.artistName+' · '+mm+(x.syncedLyrics?' · 同步歌詞':x.plainLyrics?' · 一般歌詞':' · 無歌詞')+(hasHangul(lt)?' · 韓文':isRomanized(lt)?' · 羅馬拼音':'');
     b.append(t,m);
     b.onclick = ()=>{
       if(!curTrack) return;
@@ -368,6 +380,7 @@ async function applyTranslation(id){
   if(!els.length || !trOn) return;
   const texts = els.map(e=>e.dataset.orig||'');
   if(isChinese(texts)) return;
+  if(isRomanized(texts.join('\n'))){ $('src').textContent += ' · 羅馬拼音版不翻譯，可按「找歌詞」換韓文版'; return }
   let tr = trCache.get(id);
   if(!tr){
     $('src').dataset.base = $('src').textContent;
